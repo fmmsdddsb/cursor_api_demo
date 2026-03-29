@@ -331,6 +331,7 @@ class AsyncH2CursorConnection:
             (":scheme", "https"),
             ("authorization", f"Bearer {self.auth_token}"),
             ("connect-accept-encoding", "gzip"),
+            ("connect-content-encoding", "gzip"),
             ("connect-protocol-version", "1"),
             ("content-type", "application/connect+proto"),
             ("user-agent", "connect-es/1.6.1"),
@@ -798,14 +799,70 @@ def encode_tool_result_frame(tool_enum: int, tool_call_id: str,
 
 
 # ---------------------------------------------------------------------------
+# Proxy-side tool helpers
+# ---------------------------------------------------------------------------
+
+_URL_RE = re.compile(r'https?://[^\s<>"\']+')
+
+
+def _extract_url(text: str) -> Optional[str]:
+    m = _URL_RE.search(text)
+    return m.group(0) if m else None
+
+
+def _extract_urls_from_messages(messages: List[Dict]) -> List[str]:
+    """Extract all http(s) URLs from conversation messages."""
+    urls = []
+    seen = set()
+    for m in messages:
+        content = m.get("content", "")
+        texts = []
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    texts.append(block.get("text", ""))
+                elif isinstance(block, str):
+                    texts.append(block)
+        for t in texts:
+            for url in _URL_RE.findall(t):
+                if url not in seen:
+                    seen.add(url)
+                    urls.append(url)
+    return urls
+
+
+def _iter_ddgs(query: str, max_results: int = 5, proxy: str = "") -> list:
+    """Run DDGS search, compatible with both old `duckduckgo_search` and new `ddgs`."""
+    log.debug("_iter_ddgs: query=%r max_results=%d proxy=%r", query, max_results, proxy)
+    for kw_name in ("proxy", "proxies"):
+        try:
+            kwargs = {kw_name: proxy} if proxy else {}
+            log.debug("_iter_ddgs: trying DDGS(%s=%r)", kw_name, proxy)
+            with DDGS(**kwargs) as ddgs:
+                results = list(ddgs.text(query, max_results=max_results))
+            log.debug("_iter_ddgs: got %d results with %s", len(results), kw_name)
+            return results
+        except TypeError as e:
+            log.debug("_iter_ddgs: DDGS(%s=...) TypeError: %s, trying next", kw_name, e)
+            continue
+    log.debug("_iter_ddgs: falling back to DDGS() without proxy")
+    with DDGS() as ddgs:
+        return list(ddgs.text(query, max_results=max_results))
+
+
+# ---------------------------------------------------------------------------
 # Proxy-side tool executor
 # ---------------------------------------------------------------------------
 
 class ProxyToolExecutor:
     """Executes tools that Claude Code cannot handle natively."""
 
-    def __init__(self, workspace_root: str = "."):
+    def __init__(self, workspace_root: str = ".", proxy: str = ""):
         self.workspace_root = Path(workspace_root).resolve()
+        self.proxy = proxy
+        self.context_urls: List[str] = []
 
     def can_handle(self, tool_enum: int) -> bool:
         return tool_enum not in CC_FORWARDABLE_ENUMS
@@ -815,13 +872,21 @@ class ProxyToolExecutor:
         tool_enum = tool_call.get("cursor_tool_enum", 0)
         params = tool_call.get("input", {})
         name = tool_call.get("name", "")
+        log.info("ProxyToolExecutor.execute: enum=%d name=%r params_keys=%r",
+                 tool_enum, name, list(params.keys()))
 
         try:
+            if name == "web_fetch":
+                return self._web_fetch(params)
             handler = self._HANDLERS.get(tool_enum)
             if handler:
-                return handler(self, params)
+                result, is_err = handler(self, params)
+                log.info("ProxyToolExecutor.execute: handler returned %d bytes, is_err=%s",
+                         len(result), is_err)
+                return result, is_err
             return self._stub_result(name, params), False
         except Exception as e:
+            log.error("ProxyToolExecutor.execute: exception in %s: %s", name, e, exc_info=True)
             return f"Error executing {name}: {e}", True
 
     def _read_lints(self, params: Dict) -> Tuple[str, bool]:
@@ -933,19 +998,82 @@ class ProxyToolExecutor:
 
     def _web_search(self, params: Dict) -> Tuple[str, bool]:
         query = params.get("search_term", params.get("query", ""))
+        log.info("_web_search: query=%r, context_urls=%r", query, self.context_urls)
         if not query:
             return "No search query.", True
+
+        url_in_query = _extract_url(query)
+        log.info("_web_search: url_in_query=%r", url_in_query)
+
         try:
-            with DDGS() as ddgs:
-                results = list(ddgs.text(query, max_results=8))
-            if not results:
-                return f'No results for "{query}".', False
+            results = list(_iter_ddgs(query, max_results=5, proxy=self.proxy))
+        except Exception as e:
+            results = []
+            log.warning("DDG search failed for %r: %s", query, e)
+
+        log.info("_web_search: ddgs returned %d results", len(results))
+
+        if results:
             parts = [f'Search results for: "{query}"']
             for i, r in enumerate(results, 1):
                 parts.append(f"[{i}] {r.get('title', '')}\n{r.get('href', '')}\n{r.get('body', '')}")
             return "\n\n".join(parts), False
+
+        fallback_urls = []
+        if url_in_query:
+            fallback_urls.append(url_in_query)
+        for u in self.context_urls:
+            if u not in fallback_urls:
+                fallback_urls.append(u)
+
+        log.info("_web_search: no results, fallback_urls=%r", fallback_urls)
+
+        for url in fallback_urls[:3]:
+            log.info("web_search fallback: fetching URL: %s", url)
+            content, is_err = self._web_fetch({"url": url})
+            log.info("web_search fallback: is_err=%s content_len=%d", is_err, len(content))
+            if not is_err and content.strip():
+                return f'Fetched content from {url}:\n\n{content}', False
+
+        return f'No results for "{query}".', False
+
+    @staticmethod
+    def _normalize_fetch_url(url: str) -> str:
+        """Convert GitHub blob URLs to raw URLs for direct content access."""
+        import re as _re
+        m = _re.match(
+            r'https://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.*)', url,
+        )
+        if m:
+            owner, repo, branch, path = m.groups()
+            return f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}"
+        return url
+
+    def _web_fetch(self, params: Dict) -> Tuple[str, bool]:
+        url = params.get("url", "")
+        if not url:
+            return "No URL provided.", True
+        url = self._normalize_fetch_url(url)
+        log.info("_web_fetch: url=%r proxy=%r", url, self.proxy)
+        try:
+            import urllib.request
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (compatible; ClaudeProxy/1.0)",
+            })
+            if self.proxy:
+                handler = urllib.request.ProxyHandler({
+                    "http": self.proxy, "https": self.proxy,
+                })
+                opener = urllib.request.build_opener(handler)
+            else:
+                opener = urllib.request.build_opener()
+            with opener.open(req, timeout=30) as resp:
+                content = resp.read().decode("utf-8", errors="replace")
+            log.info("_web_fetch: success, content_len=%d", len(content))
+            return content[:80000], False
         except Exception as e:
-            return f"Search failed: {e}", True
+            log.warning("_web_fetch: failed for %s: %s", url, e)
+            return f"Fetch failed: {e}", True
 
     def _read_project(self, params: Dict) -> Tuple[str, bool]:
         info = {}
@@ -1005,11 +1133,12 @@ class BidiSession:
         log.info("Sent initial request (%d bytes) on stream %d", len(body), self.conn.stream_id)
 
     async def send_cc_tool_results(self, results: List[Dict]):
+        sent = 0
         for r in results:
             tid = r.get("tool_use_id", "")
             mapping = self.tool_call_map.get(tid)
             if not mapping:
-                log.warning("No mapping for tool_result id=%s, skipping", tid)
+                log.debug("No mapping for tool_result id=%s (CC-native or stale), skipping", tid)
                 continue
             content = r.get("content", "")
             if isinstance(content, list):
@@ -1023,21 +1152,29 @@ class BidiSession:
                 content, is_error,
             )
             await self.conn.send_data(frame)
+            self.tool_call_map.pop(tid, None)
+            sent += 1
             log.info("Sent CC tool result: cc_id=%s cursor_id=%s enum=%d",
                      tid, mapping["cursor_tool_call_id"], mapping["cursor_tool_enum"])
+        if sent < len(results):
+            log.info("Tool results: %d/%d sent (%d skipped — CC-native or from prior session)",
+                     sent, len(results), len(results) - sent)
 
     async def run_bidi_loop(self, resp: web.StreamResponse,
                             anthropic_model: str,
                             is_thinking_model: bool):
         """Receive from Cursor, handle proxy tools, yield CC tools to SSE.
 
-        Returns stop_reason: 'tool_use' | 'end_turn'.
+        Returns (stop_reason, received_content) where stop_reason is
+        'tool_use' | 'end_turn' and received_content indicates whether any
+        meaningful text, thinking, or tool-call data was received.
         """
         phase = CHUNK_THINKING if is_thinking_model else CHUNK_TEXT
         block_index = 0
         current_block: Optional[str] = None
         cc_tool_calls: List[Dict] = []
         has_tool_calls = False
+        received_content = False
 
         TOOL_IDLE_TIMEOUT = 5.0
 
@@ -1106,6 +1243,7 @@ class BidiSession:
 
             if rtype == "tool_call":
                 has_tool_calls = True
+                received_content = True
                 tc = json.loads(rcontent)
                 tool_enum = tc.get("cursor_tool_enum", 0)
                 log.info("Tool call: enum=%d name=%s id=%s", tool_enum, tc.get("name"), tc.get("id"))
@@ -1130,6 +1268,7 @@ class BidiSession:
                 continue
 
             if rtype in (CHUNK_TEXT, CHUNK_THINKING):
+                received_content = True
                 target_phase = rtype if rtype in (CHUNK_TEXT, CHUNK_THINKING) else phase
                 if target_phase != current_block:
                     await open_block(target_phase)
@@ -1144,12 +1283,15 @@ class BidiSession:
         if current_block is not None:
             await resp.write(make_content_block_stop(block_index).encode())
         elif block_index == 0 and not cc_tool_calls:
-            await resp.write(make_content_block_start(0, block_type="text").encode())
-            await resp.write(make_content_block_stop(0).encode())
+            if received_content:
+                await resp.write(make_content_block_start(0, block_type="text").encode())
+                await resp.write(make_content_block_stop(0).encode())
+            # When no content at all, skip empty block — caller handles retry or writes it
 
         stop_reason = "tool_use" if cc_tool_calls else "end_turn"
-        log.info("Bidi loop done: stop_reason=%s cc_tools=%d", stop_reason, len(cc_tool_calls))
-        return stop_reason
+        log.info("Bidi loop done: stop_reason=%s cc_tools=%d received_content=%s",
+                 stop_reason, len(cc_tool_calls), received_content)
+        return stop_reason, received_content
 
     async def close(self):
         if not self._closed:
@@ -1286,17 +1428,25 @@ def extract_system_text(system_prompt: Any) -> str:
 
 
 def _extract_tool_results(messages: List[Dict]) -> List[Dict]:
-    results = []
-    for m in messages:
+    """Extract tool_results from the last user message that contains them.
+
+    CC sends the full conversation history on every continuation request.
+    We only need tool_results from the most recent round — older results
+    were already forwarded to Cursor in previous bidi-loop iterations.
+    """
+    for m in reversed(messages):
         if m.get("role") != "user":
             continue
         content = m.get("content", [])
         if not isinstance(content, list):
             continue
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "tool_result":
-                results.append(block)
-    return results
+        results = [
+            block for block in content
+            if isinstance(block, dict) and block.get("type") == "tool_result"
+        ]
+        if results:
+            return results
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -1331,10 +1481,9 @@ def _extract_search_query(body: dict) -> str:
     return ""
 
 
-def _do_ddg_search(query: str, max_results: int = 8) -> list:
+def _do_ddg_search(query: str, max_results: int = 8, proxy: str = "") -> list:
     try:
-        with DDGS() as ddgs:
-            return list(ddgs.text(query, max_results=max_results))
+        return _iter_ddgs(query, max_results=max_results, proxy=proxy)
     except Exception as e:
         log.warning("DDG search failed for %r: %s", query, e)
         return []
@@ -1351,12 +1500,14 @@ def _format_search_results(query: str, results: list) -> str:
 
 
 async def _handle_web_search_subagent(
-    request: web.Request, body: dict, stream: bool,
+    request: web.Request, body: dict, stream: bool, proxy: str = "",
 ) -> web.StreamResponse:
     query = _extract_search_query(body)
     log.info("WEB_SEARCH intercept: query=%r", query)
     loop = asyncio.get_event_loop()
-    results = await loop.run_in_executor(None, _do_ddg_search, query)
+    results = await loop.run_in_executor(
+        None, lambda: _do_ddg_search(query, proxy=proxy),
+    )
     anthropic_model = body.get("model", "claude-opus-4-6")
     search_text = _format_search_results(query, results)
 
@@ -1423,13 +1574,38 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
     supported_tools = map_anthropic_tools(tools) if tools else None
 
     if _is_web_search_subagent(body):
-        return await _handle_web_search_subagent(request, body, stream)
+        return await _handle_web_search_subagent(
+            request, body, stream, proxy=backend_cfg.get("proxy", ""),
+        )
 
     tool_results = _extract_tool_results(messages)
-    session: Optional[BidiSession] = state.active_session
-
-    is_continuation = bool(tool_results) and session is not None and not session._closed
     is_thinking_model = "thinking" in cursor_model
+
+    # --- Find matching session for continuation via tool_use_id ---
+    session: Optional[BidiSession] = None
+    session_id: Optional[str] = None
+    if tool_results:
+        for sid, s in list(state.active_sessions.items()):
+            if s._closed:
+                state.active_sessions.pop(sid, None)
+                continue
+            for tr in tool_results:
+                if tr.get("tool_use_id", "") in s.tool_call_map:
+                    session = s
+                    session_id = sid
+                    break
+            if session:
+                break
+
+    is_continuation = session is not None
+
+    # --- Evict stale sessions ---
+    now = time.time()
+    for sid in [k for k, v in state.active_sessions.items()
+                if v._closed or (now - v.created_at > SESSION_TIMEOUT)]:
+        stale = state.active_sessions.pop(sid, None)
+        if stale and not stale._closed:
+            await stale.close()
 
     cursor_messages = []
     for m in messages:
@@ -1439,31 +1615,57 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
         })
 
     log.info("=" * 60)
-    log.info("REQUEST: model=%s->%s stream=%s tools=%d continuation=%s",
-             anthropic_model, cursor_model, stream, len(tools), is_continuation)
+    log.info("REQUEST: model=%s->%s stream=%s tools=%d continuation=%s sessions=%d",
+             anthropic_model, cursor_model, stream, len(tools),
+             is_continuation, len(state.active_sessions))
     log.info("=" * 60)
 
     if is_continuation:
-        log.info("Continuation: sending %d tool results to Cursor", len(tool_results))
+        log.info("Continuation: sending %d tool results to session %s", len(tool_results), session_id)
+
+        # Drain any pending server data (e.g. END_STREAM / trailer) that
+        # arrived while CC was executing tools.  If the stream is already
+        # closed by Cursor we must fall back to a fresh connection instead
+        # of sending tool results into the void.
         try:
-            await session.send_cc_tool_results(tool_results)
-        except Exception as e:
-            log.error("Failed to send tool results: %s", e)
+            await session.conn._pump(timeout=0.1)
+        except asyncio.TimeoutError:
+            pass
+
+        if session.conn._stream_ended:
+            log.warning("Bidi stream closed by server before continuation; "
+                        "falling back to fresh connection")
             await session.close()
-            state.active_session = None
+            state.active_sessions.pop(session_id, None)
             is_continuation = False
+            session = None
+            session_id = None
+        else:
+            try:
+                await session.send_cc_tool_results(tool_results)
+            except Exception as e:
+                log.error("Failed to send tool results: %s", e)
+                await session.close()
+                state.active_sessions.pop(session_id, None)
+                is_continuation = False
+                session = None
+                session_id = None
 
     if not is_continuation:
-        if session and not session._closed:
-            await session.close()
+        session_id = uuid.uuid4().hex[:16]
         conn = AsyncH2CursorConnection(
             backend_cfg["auth_token"], backend_cfg.get("machine_id"),
         )
-        proxy_exec = ProxyToolExecutor(backend_cfg.get("workspace", "."))
+        proxy_exec = ProxyToolExecutor(
+            backend_cfg.get("workspace", "."),
+            proxy=backend_cfg.get("proxy", ""),
+        )
+        proxy_exec.context_urls = _extract_urls_from_messages(messages)
+        log.info("Context URLs extracted from messages: %r", proxy_exec.context_urls)
         session = BidiSession(conn=conn, proxy_executor=proxy_exec)
         if tools:
             session.cc_tool_schemas = _build_cc_tool_schemas(tools)
-        state.active_session = session
+        state.active_sessions[session_id] = session
 
         try:
             await session.send_initial_request(
@@ -1472,14 +1674,15 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
         except Exception as e:
             log.error("Failed to open bidi session: %s", e)
             await session.close()
-            state.active_session = None
+            state.active_sessions.pop(session_id, None)
             return web.json_response(
                 {"type": "error", "error": {"type": "api_error", "message": str(e)}},
                 status=502,
             )
 
     if not stream:
-        return await _handle_non_stream(session, anthropic_model, is_thinking_model, state)
+        return await _handle_non_stream(session, anthropic_model, is_thinking_model,
+                                        state, session_id)
 
     msg_id = f"msg_{uuid.uuid4().hex[:24]}"
     resp = web.StreamResponse(status=200, headers={
@@ -1489,8 +1692,11 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
     await resp.prepare(request)
     await resp.write(make_message_start(anthropic_model, msg_id).encode())
 
+    received_content = False
     try:
-        stop_reason = await session.run_bidi_loop(resp, anthropic_model, is_thinking_model)
+        stop_reason, received_content = await session.run_bidi_loop(
+            resp, anthropic_model, is_thinking_model,
+        )
     except (ConnectionResetError, ConnectionError) as e:
         log.warning("Client disconnected: %s", e)
         return resp
@@ -1498,7 +1704,50 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
         log.error("Bidi loop error: %s", e, exc_info=True)
         stop_reason = "end_turn"
         await session.close()
-        state.active_session = None
+        state.active_sessions.pop(session_id, None)
+
+    # If the continuation's bidi loop got no content (server closed the
+    # stream after we sent tool results, or END_STREAM arrived late),
+    # retry the whole request on a fresh h2 connection.
+    if not received_content and is_continuation and stop_reason == "end_turn":
+        log.warning("No content from continuation (stream likely closed); "
+                    "retrying with fresh connection")
+        await session.close()
+        state.active_sessions.pop(session_id, None)
+
+        session_id = uuid.uuid4().hex[:16]
+        conn = AsyncH2CursorConnection(
+            backend_cfg["auth_token"], backend_cfg.get("machine_id"),
+        )
+        proxy_exec = ProxyToolExecutor(
+            backend_cfg.get("workspace", "."),
+            proxy=backend_cfg.get("proxy", ""),
+        )
+        proxy_exec.context_urls = _extract_urls_from_messages(messages)
+        session = BidiSession(conn=conn, proxy_executor=proxy_exec)
+        if tools:
+            session.cc_tool_schemas = _build_cc_tool_schemas(tools)
+        state.active_sessions[session_id] = session
+
+        try:
+            await session.send_initial_request(
+                cursor_messages, cursor_model, instruction, supported_tools,
+            )
+            stop_reason, received_content = await session.run_bidi_loop(
+                resp, anthropic_model, is_thinking_model,
+            )
+        except (ConnectionResetError, ConnectionError) as e:
+            log.warning("Client disconnected during retry: %s", e)
+            return resp
+        except Exception as e:
+            log.error("Retry bidi loop error: %s", e, exc_info=True)
+            stop_reason = "end_turn"
+            await session.close()
+            state.active_sessions.pop(session_id, None)
+
+    if not received_content:
+        await resp.write(make_content_block_start(0, block_type="text").encode())
+        await resp.write(make_content_block_stop(0).encode())
 
     try:
         await resp.write(make_message_delta(stop_reason).encode())
@@ -1509,14 +1758,15 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
 
     if stop_reason == "end_turn":
         await session.close()
-        state.active_session = None
+        state.active_sessions.pop(session_id, None)
 
     return resp
 
 
 async def _handle_non_stream(session: BidiSession, anthropic_model: str,
                               is_thinking_model: bool,
-                              state: "_AppState") -> web.Response:
+                              state: "_AppState",
+                              session_id: str) -> web.Response:
     """Collect full response, return as JSON."""
 
     class _FakeResp:
@@ -1531,11 +1781,11 @@ async def _handle_non_stream(session: BidiSession, anthropic_model: str,
     await fake_sse.write(make_message_start(anthropic_model, f"msg_{uuid.uuid4().hex[:24]}").encode())
 
     try:
-        stop_reason = await session.run_bidi_loop(fake_sse, anthropic_model, is_thinking_model)
+        stop_reason, _received = await session.run_bidi_loop(fake_sse, anthropic_model, is_thinking_model)
     except Exception as e:
         log.error("Non-stream error: %s", e, exc_info=True)
         await session.close()
-        state.active_session = None
+        state.active_sessions.pop(session_id, None)
         return web.json_response(
             {"type": "error", "error": {"type": "api_error", "message": str(e)}},
             status=502,
@@ -1586,7 +1836,7 @@ async def _handle_non_stream(session: BidiSession, anthropic_model: str,
 
     if stop_reason == "end_turn":
         await session.close()
-        state.active_session = None
+        state.active_sessions.pop(session_id, None)
 
     return web.json_response({
         "id": f"msg_{uuid.uuid4().hex[:24]}", "type": "message",
@@ -1641,10 +1891,10 @@ async def handle_health(request: web.Request) -> web.Response:
 # ---------------------------------------------------------------------------
 
 class _AppState:
-    __slots__ = ("backend_cfg", "active_session")
+    __slots__ = ("backend_cfg", "active_sessions")
     def __init__(self, backend_cfg: Dict):
         self.backend_cfg = backend_cfg
-        self.active_session: Optional[BidiSession] = None
+        self.active_sessions: Dict[str, BidiSession] = {}
 
 
 def create_app(backend_cfg: Dict) -> web.Application:
@@ -1666,8 +1916,10 @@ def create_app(backend_cfg: Dict) -> web.Application:
 
     async def on_cleanup(app_: web.Application):
         s = app_["state"]
-        if s.active_session:
-            await s.active_session.close()
+        for sess in list(s.active_sessions.values()):
+            if not sess._closed:
+                await sess.close()
+        s.active_sessions.clear()
 
     app.on_cleanup.append(on_cleanup)
     return app
@@ -1678,6 +1930,8 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8082)
     parser.add_argument("--workspace", default=".")
+    parser.add_argument("--proxy", default="http://127.0.0.1:7897",
+                        help="HTTP/SOCKS proxy URL, e.g. http://127.0.0.1:7897")
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args()
 
@@ -1704,10 +1958,19 @@ def main():
         except Exception:
             pass
 
+    proxy_url = (args.proxy
+                 or os.environ.get("HTTPS_PROXY", "")
+                 or os.environ.get("HTTP_PROXY", "")
+                 or os.environ.get("ALL_PROXY", "")
+                 or os.environ.get("https_proxy", "")
+                 or os.environ.get("http_proxy", "")
+                 or os.environ.get("all_proxy", ""))
+
     backend_cfg = {
         "auth_token": token,
         "machine_id": machine_id,
         "workspace": str(Path(args.workspace).resolve()),
+        "proxy": proxy_url,
     }
 
     app = create_app(backend_cfg)
@@ -1717,6 +1980,7 @@ def main():
     log.info("=" * 60)
     log.info("Listening on http://%s:%d", args.host, args.port)
     log.info("Workspace : %s", backend_cfg["workspace"])
+    log.info("Proxy     : %s", backend_cfg["proxy"] or "(none)")
     log.info("Model     : %s", DEFAULT_CURSOR_MODEL)
     log.info("")
     log.info("Configure Claude Code:")
