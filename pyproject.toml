@@ -6,9 +6,11 @@ requires-python = ">=3.10"
 dependencies = [
     "aiohttp>=3.9.0",
     "httpx[http2]>=0.25.0",
+    "h2>=4.1.0",
     "protobuf>=4.25.0",
     "grpcio>=1.60.0",
     "grpcio-tools>=1.60.0",
+    "duckduckgo-search>=7.0.0",
 ]
 
 [project.optional-dependencies]
