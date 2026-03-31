@@ -32,9 +32,10 @@ import gzip
 import hashlib
 import platform
 import subprocess
+import shutil
 from typing import Optional, Dict, List, Any, Tuple, Set
 from dataclasses import dataclass, field as dataclass_field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from datetime import datetime
 
 import h2.connection
@@ -76,8 +77,12 @@ MODEL_MAP = {
     "claude-sonnet-4-6-20250620": "claude-4.6-sonnet-medium-thinking",
     "claude-sonnet-4-6": "claude-4.6-sonnet-medium-thinking",
     "claude-4.6-sonnet": "claude-4.6-sonnet-medium-thinking",
-    "claude-opus-4-6": "claude-4.6-opus-high-thinking",
-    "claude-4.6-opus": "claude-4.6-opus-high-thinking",
+    "claude-opus-4-6-20260301": "claude-4.6-opus-high",
+    "claude-opus-4-6": "claude-4.6-opus-high",
+    "claude-4.6-opus": "claude-4.6-opus-high",
+    "claude-opus-4-6-20260301-thinking": "claude-4.6-opus-high-thinking",
+    "claude-opus-4-6-thinking": "claude-4.6-opus-high-thinking",
+    "claude-4.6-opus-thinking": "claude-4.6-opus-high-thinking",
 }
 DEFAULT_CURSOR_MODEL = "claude-4.6-opus-high-thinking"
 
@@ -121,12 +126,16 @@ CURSOR_NAME_TO_CC: Dict[str, str] = {
     "web_fetch": "WebFetch",
 }
 
+_CC_NAME_LOWER: Dict[str, str] = {v.lower(): v for v in CURSOR_NAME_TO_CC.values()}
+
 _PARAM_SYNONYMS: Dict[str, str] = {
     "search_term": "query", "query": "search_term",
-    "relative_workspace_path": "file_path", "file_path": "relative_workspace_path",
-    "target_file": "file_path", "directory_path": "path", "path": "directory_path",
-    "contents_after_edit": "content", "content": "contents_after_edit",
-    "regex": "pattern", "pattern": "regex",
+    "relative_workspace_path": "path",
+    "file_path": "path",
+    "target_file": "path",
+    "directory_path": "path", "path": "file_path",
+    "contents_after_edit": "contents", "content": "contents", "contents": "content",
+    "regex": "pattern", "pattern": "glob_pattern", "glob_pattern": "pattern",
 }
 
 RESULT_FIELD_MAP: Dict[int, int] = {
@@ -149,15 +158,264 @@ def _build_cc_tool_schemas(tools: List[Dict]) -> Dict[str, set]:
     return schemas
 
 
+def _resolve_cursor_path_for_cc(path_value: Any, workspace_root: Optional[Path]) -> Any:
+    """Convert Cursor workspace-relative paths to absolute paths for CC tools."""
+    if not isinstance(path_value, str) or not path_value:
+        return path_value
+    if path_value.startswith(("http://", "https://")):
+        return path_value
+    p = Path(path_value)
+    if p.is_absolute() or workspace_root is None:
+        return str(p)
+    return str((workspace_root / p).resolve())
+
+
+def _windows_path_to_posix(path_value: str) -> str:
+    """Convert a Windows path to Git Bash/MSYS style."""
+    if not path_value:
+        return path_value
+    if path_value.startswith(("//", "/")):
+        return path_value.replace("\\", "/")
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", path_value)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/")
+        return f"/{drive}/{rest}"
+    return path_value.replace("\\", "/")
+
+
+def _bash_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def _looks_like_real_windows_bash(path_value: str) -> bool:
+    norm = path_value.replace("/", "\\").lower()
+    if not norm.endswith("bash.exe"):
+        return False
+    # Exclude the WSL launcher and WindowsApps shim.
+    if norm.endswith(r"\windows\system32\bash.exe"):
+        return False
+    if "\\windowsapps\\" in norm:
+        return False
+    return os.path.exists(path_value)
+
+
+def _candidate_git_bash_paths_from_git(git_path: str) -> List[str]:
+    git_path_obj = Path(git_path)
+    return [
+        str((git_path_obj.parent.parent / "bin" / "bash.exe")),
+        str((git_path_obj.parent.parent / "usr" / "bin" / "bash.exe")),
+    ]
+
+
+def _discover_windows_git_path() -> str:
+    candidates: List[str] = []
+
+    git_from_path = shutil.which("git")
+    if git_from_path:
+        candidates.append(git_from_path)
+
+    try:
+        res = subprocess.run(
+            ["where.exe", "git"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.stdout:
+            candidates.extend([line.strip() for line in res.stdout.splitlines() if line.strip()])
+    except Exception:
+        pass
+
+    for candidate in candidates:
+        if candidate.lower().endswith("git.exe") and os.path.exists(candidate):
+            return candidate
+    return ""
+
+
+def _find_windows_bash_path() -> str:
+    """Best-effort Git Bash lookup for prompt metadata and nested `claude` runs."""
+    explicit = os.environ.get("CLAUDE_CODE_GIT_BASH_PATH", "")
+    if explicit and _looks_like_real_windows_bash(explicit):
+        return explicit
+
+    candidates: List[str] = []
+    git_path = _discover_windows_git_path()
+    if git_path:
+        candidates.extend(_candidate_git_bash_paths_from_git(git_path))
+
+    shell_env = os.environ.get("SHELL", "")
+    if shell_env:
+        candidates.append(shell_env)
+
+    candidates.extend([
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\usr\bin\bash.exe",
+    ])
+
+    for candidate in candidates:
+        if candidate and _looks_like_real_windows_bash(candidate):
+            return candidate
+
+    return "bash"
+
+
+def _unwrap_cmd_exe_command(command: str) -> str:
+    m = re.match(
+        r'^\s*cmd(?:\.exe)?\s+/c\s+(".*"|\'.*\'|.+?)\s*$',
+        command,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return command
+    inner = m.group(1).strip()
+    if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in "\"'":
+        inner = inner[1:-1]
+    # CMD commonly chains commands with single '&'; normalize them for Bash.
+    inner = re.sub(r'(?<!&)&(?!&)', ' && ', inner)
+    return inner.strip()
+
+
+def _rewrite_cmd_set_to_export(command: str) -> str:
+    pattern = re.compile(
+        r'(^|&&\s*|;\s*)(set)\s+([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|\'([^\']*)\'|([^\s;&|]+))',
+        flags=re.IGNORECASE,
+    )
+
+    def repl(m: re.Match) -> str:
+        prefix = m.group(1)
+        key = m.group(3)
+        value = m.group(4) or m.group(5) or m.group(6) or ""
+        return f"{prefix}export {key}={_bash_single_quote(value)}"
+
+    return pattern.sub(repl, command)
+
+
+def _inject_windows_claude_env(command: str) -> str:
+    if re.search(r'(^|[\s;&|])(?:export\s+)?CLAUDE_CODE_GIT_BASH_PATH=', command):
+        return command
+    if not re.search(r'(^|[\s;&|()])claude(?:\.cmd|\.exe)?\b', command, flags=re.IGNORECASE):
+        return command
+
+    bash_path = _find_windows_bash_path()
+    if not bash_path or bash_path == "bash":
+        return command
+
+    injected = False
+
+    def repl(m: re.Match) -> str:
+        nonlocal injected
+        if injected:
+            return m.group(0)
+        injected = True
+        prefix = m.group(1)
+        cmd = m.group(2)
+        return f"{prefix}CLAUDE_CODE_GIT_BASH_PATH={_bash_single_quote(bash_path)} {cmd}"
+
+    return re.sub(
+        r'(^|&&\s*|;\s*|\|\|\s*)(claude(?:\.cmd|\.exe)?\b)',
+        repl,
+        command,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+
+
+def _normalize_cmd_style_dir(command: str) -> Optional[str]:
+    """
+    Convert a common CMD-style `dir /s /b <pattern>` command into a Bash `find`.
+    """
+    m = re.match(r'^\s*dir\s+/s\s+/b\s+(.+?)\s*$', command, flags=re.IGNORECASE)
+    if not m:
+        return None
+
+    raw_target = m.group(1).strip()
+    if len(raw_target) >= 2 and raw_target[0] == raw_target[-1] and raw_target[0] in "\"'":
+        raw_target = raw_target[1:-1]
+
+    target_path = PureWindowsPath(raw_target)
+    wildcard_name = None
+    if any(ch in target_path.name for ch in "*?"):
+        wildcard_name = target_path.name
+        search_root = str(target_path.parent)
+    else:
+        search_root = raw_target
+
+    search_root = _windows_path_to_posix(search_root)
+    if wildcard_name:
+        return f"find {_bash_single_quote(search_root)} -type f -name {_bash_single_quote(wildcard_name)}"
+    return f"find {_bash_single_quote(search_root)} -type f"
+
+
+def _normalize_windowsish_bash_command(
+    command: str,
+    cwd: Optional[str] = None,
+) -> str:
+    """
+    Normalize the most common CMD-style commands/paths before forwarding to Bash.
+    """
+    normalized = command.strip()
+    if not normalized:
+        return normalized
+
+    normalized = _unwrap_cmd_exe_command(normalized)
+    normalized = _rewrite_cmd_set_to_export(normalized)
+
+    cd_match = re.match(
+        r'^\s*cd\s+/d\s+(".*?"|\'.*?\'|\S+)(?:\s*&&\s*(.*))?\s*$',
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if cd_match:
+        raw_path = cd_match.group(1).strip().strip("\"'")
+        tail = (cd_match.group(2) or "").strip()
+        normalized = f"cd {_bash_single_quote(_windows_path_to_posix(raw_path))}"
+        if tail:
+            normalized += f" && {tail}"
+
+    dir_rewritten = _normalize_cmd_style_dir(normalized)
+    if dir_rewritten:
+        normalized = dir_rewritten
+
+    # Rewrite obvious Windows path tokens that Bash would misread due to backslashes.
+    normalized = re.sub(
+        r'(?<![\w/.-])([A-Za-z]:\\[^\s"\'|&;<>]*)',
+        lambda m: _windows_path_to_posix(m.group(1)),
+        normalized,
+    )
+    normalized = re.sub(
+        r'(?<![\w/.-])([^\s"\'|&;<>]*\\[^\s"\'|&;<>]*\.[A-Za-z0-9_*?]+)',
+        lambda m: m.group(1).replace("\\", "/"),
+        normalized,
+    )
+
+    normalized = _inject_windows_claude_env(normalized)
+
+    if cwd:
+        cwd_posix = _windows_path_to_posix(cwd) if re.match(r'^[A-Za-z]:[\\/]', cwd) else cwd.replace("\\", "/")
+        if not re.match(r"^\s*(cd|pushd)\b", normalized, flags=re.IGNORECASE):
+            normalized = f"cd {_bash_single_quote(cwd_posix)} && {normalized}"
+
+    return normalized
+
+
 def _translate_cursor_tool_to_cc(
     call: Dict, cc_schemas: Optional[Dict[str, set]] = None,
+    workspace_root: Optional[Path] = None,
 ) -> Dict:
     cursor_name = call.get("name", "")
     cc_name = CURSOR_NAME_TO_CC.get(cursor_name, cursor_name)
     raw_input = dict(call.get("input", {}))
 
     if cursor_name == "run_terminal_cmd":
-        cc_input: Dict[str, Any] = {"command": raw_input.get("command", "")}
+        command = raw_input.get("command", "")
+        cwd = raw_input.get("cwd")
+        if sys.platform == "win32":
+            command = _normalize_windowsish_bash_command(command, cwd=cwd)
+        cc_input: Dict[str, Any] = {"command": command}
         if raw_input.get("timeout"):
             cc_input["timeout"] = raw_input["timeout"]
     elif cursor_name == "web_search":
@@ -167,13 +425,20 @@ def _translate_cursor_tool_to_cc(
         target = (raw_input.get("target_file")
                   or raw_input.get("relative_workspace_path")
                   or raw_input.get("file_path", ""))
-        cc_input = {"file_path": target}
-        if raw_input.get("start_line_one_indexed") is not None:
-            cc_input["offset"] = raw_input["start_line_one_indexed"]
+        target = _resolve_cursor_path_for_cc(target, workspace_root)
+        cc_input = {"path": target, "target_file": target, "file_path": target}
+        start = raw_input.get("start_line_one_indexed")
+        if start is not None:
+            cc_input["offset"] = start
         elif raw_input.get("offset") is not None:
             cc_input["offset"] = raw_input["offset"]
-        if raw_input.get("end_line_one_indexed_inclusive") is not None:
-            cc_input["limit"] = raw_input["end_line_one_indexed_inclusive"]
+            start = raw_input["offset"]
+        end = raw_input.get("end_line_one_indexed_inclusive")
+        if end is not None:
+            if start is not None:
+                cc_input["limit"] = end - start + 1
+            else:
+                cc_input["limit"] = end
         elif raw_input.get("limit") is not None:
             cc_input["limit"] = raw_input["limit"]
     elif cursor_name in ("grep", "codebase_search"):
@@ -183,31 +448,59 @@ def _translate_cursor_tool_to_cc(
         if raw_input.get("include"):
             cc_input["include"] = raw_input["include"]
     elif cursor_name == "search_replace":
-        cc_input = {
-            "file_path": raw_input.get("relative_workspace_path", raw_input.get("file_path", "")),
-            "old_string": raw_input.get("old_string", ""),
-            "new_string": raw_input.get("new_string", ""),
-        }
+        file_path = raw_input.get("relative_workspace_path", raw_input.get("file_path", ""))
+        file_path = _resolve_cursor_path_for_cc(file_path, workspace_root)
+        old_string = raw_input.get("old_string", "")
+        new_string = raw_input.get("new_string", "")
+        contents = raw_input.get("contents_after_edit", raw_input.get("contents", raw_input.get("content", "")))
+
+        if not old_string and contents:
+            cc_name = "Write"
+            cc_input = {"path": file_path, "file_path": file_path, "content": contents}
+            log.info("_translate search_replace -> Write (create): file=%s content_len=%d",
+                     file_path, len(contents))
+        else:
+            cc_input = {
+                "path": file_path, "file_path": file_path,
+                "old_string": old_string,
+                "new_string": new_string,
+            }
     elif cursor_name == "write":
-        cc_input = {
-            "file_path": raw_input.get("relative_workspace_path", raw_input.get("file_path", "")),
-            "content": raw_input.get("content", raw_input.get("contents_after_edit", "")),
-        }
+        file_path = raw_input.get("relative_workspace_path", raw_input.get("file_path", ""))
+        file_path = _resolve_cursor_path_for_cc(file_path, workspace_root)
+        contents = (raw_input.get("contents_after_edit")
+                    or raw_input.get("content")
+                    or raw_input.get("contents")
+                    or raw_input.get("new_string", ""))
+        cc_name = "Write"
+        cc_input = {"path": file_path, "file_path": file_path, "content": contents, "contents": contents}
+        log.info("_translate write: raw_keys=%s file_path=%s contents_len=%d",
+                 list(raw_input.keys()), cc_input.get("file_path", ""),
+                 len(cc_input.get("content", "")))
     elif cursor_name in ("glob_file_search", "file_search"):
-        cc_input = {"pattern": raw_input.get("pattern", raw_input.get("query", ""))}
+        cc_input = {"glob_pattern": raw_input.get("pattern", raw_input.get("query", raw_input.get("glob_pattern", "")))}
+        if raw_input.get("path"):
+            cc_input["path"] = _resolve_cursor_path_for_cc(raw_input["path"], workspace_root)
     elif cursor_name == "list_dir":
-        cc_input = {"path": raw_input.get("directory_path", raw_input.get("path", "."))}
+        dir_path = raw_input.get("directory_path", raw_input.get("path", "."))
+        cc_input = {"path": _resolve_cursor_path_for_cc(dir_path, workspace_root)}
     elif cursor_name == "web_fetch":
         cc_input = {"url": raw_input.get("url", "")}
     elif cursor_name == "delete_file":
-        cc_input = {
-            "file_path": raw_input.get("relative_workspace_path", raw_input.get("file_path", "")),
-        }
+        fp = raw_input.get("relative_workspace_path", raw_input.get("file_path", ""))
+        fp = _resolve_cursor_path_for_cc(fp, workspace_root)
+        cc_input = {"path": fp, "file_path": fp}
     else:
         cc_input = raw_input
 
-    if cc_schemas and cc_name in cc_schemas:
-        accepted = cc_schemas[cc_name]
+    schema_key = cc_name if cc_name in cc_schemas else None if not cc_schemas else None
+    if not schema_key and cc_schemas:
+        for sk in cc_schemas:
+            if sk.lower() == cc_name.lower():
+                schema_key = sk
+                break
+    if schema_key:
+        accepted = cc_schemas[schema_key]
         validated: Dict[str, Any] = {}
         for k, v in cc_input.items():
             if k in accepted:
@@ -220,9 +513,19 @@ def _translate_cursor_tool_to_cc(
                     if _PARAM_SYNONYMS.get(rk) == expected:
                         validated[expected] = rv
                         break
+        remapped_keys = {k for k in cc_input if _PARAM_SYNONYMS.get(k) in validated}
+        dropped = set(cc_input.keys()) - set(validated.keys()) - remapped_keys
+        if dropped:
+            log.warning("_translate %s->%s: schema validation dropped keys: %s (accepted=%s)",
+                        cursor_name, cc_name, dropped, accepted)
         cc_input = validated
 
-    return {"id": call["id"], "name": cc_name, "input": cc_input}
+    translated = {"id": call["id"], "name": cc_name, "input": cc_input}
+    if cc_name in {"Read", "Write", "Edit", "Delete", "ListDir", "Glob"}:
+        log.info("Translated %s->%s: input_keys=%s path=%s",
+                 cursor_name, cc_name, list(cc_input.keys()),
+                 cc_input.get("file_path", cc_input.get("path", "")))
+    return translated
 
 
 def map_anthropic_tools(tools: List[Dict]) -> List[int]:
@@ -404,7 +707,10 @@ class AsyncH2CursorConnection:
                 max_frame = self.h2_conn.max_outbound_frame_size
                 chunk_size = min(len(remaining), window, max_frame)
                 if chunk_size == 0:
-                    await self._pump(timeout=1.0)
+                    try:
+                        await self._pump(timeout=1.0)
+                    except asyncio.TimeoutError:
+                        pass
                     continue
                 is_last = end_stream and chunk_size >= len(remaining)
                 self.h2_conn.send_data(
@@ -450,6 +756,9 @@ class AsyncH2CursorConnection:
             await self.writer.drain()
 
     async def _pump(self, timeout: float = 1.0):
+        if self.reader is None:
+            self._stream_ended = True
+            return
         data = await asyncio.wait_for(self.reader.read(65535), timeout=timeout)
         if not data:
             self._stream_ended = True
@@ -467,7 +776,18 @@ class AsyncH2CursorConnection:
             elif isinstance(ev, h2.events.StreamReset):
                 log.warning("h2 stream reset: error_code=%s", ev.error_code)
                 self._stream_ended = True
+            elif isinstance(ev, h2.events.PingReceived):
+                pass  # h2 library auto-responds to pings
         await self._flush()
+
+    async def ping(self):
+        """Send an h2 PING frame to keep the connection alive."""
+        if self.h2_conn and self.writer and not self._stream_ended:
+            try:
+                self.h2_conn.ping(b"\x00" * 8)
+                await self._flush()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +855,11 @@ def encode_request(messages: List[Dict], model_name: str,
     meta += ProtobufEncoder.encode_field(1, 2, sys.platform)
     meta += ProtobufEncoder.encode_field(2, 2, platform.machine())
     meta += ProtobufEncoder.encode_field(3, 2, "6.13.0")
-    meta += ProtobufEncoder.encode_field(4, 2, sys.executable or "/usr/bin/python3")
+    if sys.platform == "win32":
+        shell_path = _find_windows_bash_path()
+    else:
+        shell_path = os.environ.get("SHELL", "/bin/bash")
+    meta += ProtobufEncoder.encode_field(4, 2, shell_path)
     meta += ProtobufEncoder.encode_field(5, 2, datetime.now().isoformat())
     msg += ProtobufEncoder.encode_field(26, 2, meta)
 
@@ -583,31 +907,215 @@ def decode_tool_call(data: bytes) -> Optional[Dict]:
         fields = ProtobufDecoder.decode_message(data)
         tool_call_id = ProtobufDecoder.get_string(fields, 3)
         if not tool_call_id:
+            log.info("decode_tool_call: no tool_call_id (field 3), fields=%s",
+                     sorted(fields.keys()))
             return None
         tool_enum = ProtobufDecoder.get_int(fields, 1) or 0
         name = ProtobufDecoder.get_string(fields, 9) or "unknown"
         raw_args = ProtobufDecoder.get_string(fields, 10) or ""
-        params: Dict[str, Any] = {}
-        if raw_args:
-            try:
-                params = json.loads(raw_args)
-            except (json.JSONDecodeError, TypeError):
-                pass
-        if not params:
-            params = _extract_typed_params(fields, name)
+        is_streaming = bool(ProtobufDecoder.get_int(fields, 14) or 0)
+        is_last_message = bool(ProtobufDecoder.get_int(fields, 15) or 0)
+        params, json_complete = _decode_json_args(raw_args)
+        typed_params = _extract_typed_params(fields, name, source="client_side_tool_call")
+        if typed_params:
+            params = typed_params if not params else {**typed_params, **params}
+        log.info("decode_tool_call: enum=%d name=%s id=%s params_keys=%s raw_args_len=%d "
+                 "json_complete=%s streaming=%s last=%s typed_keys=%s",
+                 tool_enum, name, tool_call_id, list(params.keys()), len(raw_args),
+                 json_complete, is_streaming, is_last_message, list(typed_params.keys()))
         return {"id": tool_call_id, "name": name, "input": params,
-                "cursor_tool_enum": tool_enum}
-    except Exception:
+                "cursor_tool_enum": tool_enum, "json_complete": json_complete,
+                "raw_args": raw_args, "is_streaming": is_streaming,
+                "is_last_message": is_last_message,
+                "stream_source": "client_side_tool_call"}
+    except Exception as e:
+        log.info("decode_tool_call: exception: %s (data_len=%d)", e, len(data))
         return None
 
 
-def _extract_typed_params(fields: Dict, name: str) -> Dict[str, Any]:
-    params: Dict[str, Any] = {}
+def _decode_json_args(raw_args: str) -> Tuple[Dict[str, Any], bool]:
+    if not raw_args:
+        return {}, True
     try:
-        for fnum, param_extract in _TYPED_PARAM_EXTRACTORS:
+        decoded = json.loads(raw_args)
+        if isinstance(decoded, dict):
+            return decoded, True
+        return {"value": decoded}, True
+    except (json.JSONDecodeError, TypeError):
+        log.info("decode_tool_call: raw_args JSON incomplete (%d bytes): %s",
+                 len(raw_args), raw_args[:200])
+        return {}, False
+
+
+def decode_partial_tool_call(data: bytes) -> Optional[Dict]:
+    try:
+        fields = ProtobufDecoder.decode_message(data)
+        tool_call_id = ProtobufDecoder.get_string(fields, 2)
+        if not tool_call_id:
+            return None
+        return {
+            "id": tool_call_id,
+            "name": ProtobufDecoder.get_string(fields, 3) or "unknown",
+            "input": {},
+            "cursor_tool_enum": ProtobufDecoder.get_int(fields, 1) or 0,
+            "json_complete": False,
+            "raw_args": "",
+            "is_streaming": True,
+            "is_last_message": False,
+            "stream_source": "partial_tool_call",
+            "saw_partial_start": True,
+        }
+    except Exception as e:
+        log.debug("decode_partial_tool_call: exception: %s (data_len=%d)", e, len(data))
+        return None
+
+
+def decode_streamed_tool_call(data: bytes, *, version: int) -> Optional[Dict]:
+    try:
+        fields = ProtobufDecoder.decode_message(data)
+        tool_call_id = ProtobufDecoder.get_string(fields, 2)
+        if not tool_call_id:
+            return None
+        raw_args_field = 10 if version == 2 else 9
+        raw_args = ProtobufDecoder.get_string(fields, raw_args_field) or ""
+        params, json_complete = _decode_json_args(raw_args)
+        typed_params = _extract_typed_params(fields, "", source=f"streamed_tool_call_v{version}")
+        if typed_params:
+            params = typed_params if not params else {**typed_params, **params}
+        return {
+            "id": tool_call_id,
+            "name": ProtobufDecoder.get_string(fields, 8 if version == 2 else 8) or "unknown",
+            "input": params,
+            "cursor_tool_enum": ProtobufDecoder.get_int(fields, 1) or 0,
+            "json_complete": json_complete,
+            "raw_args": raw_args,
+            "is_streaming": True,
+            "is_last_message": False,
+            "stream_source": f"streamed_tool_call_v{version}",
+        }
+    except Exception as e:
+        log.debug("decode_streamed_tool_call(v%s): exception: %s (data_len=%d)",
+                  version, e, len(data))
+        return None
+
+
+def _merge_raw_args(existing: str, new: str) -> str:
+    if not existing:
+        return new
+    if not new:
+        return existing
+    if new.startswith(existing):
+        return new
+    if existing.startswith(new):
+        return existing
+    max_overlap = min(len(existing), len(new))
+    for overlap in range(max_overlap, 0, -1):
+        if existing[-overlap:] == new[:overlap]:
+            return existing + new[overlap:]
+    return existing + new
+
+
+def _merge_tool_call_chunk(existing: Optional[Dict], incoming: Dict) -> Dict:
+    merged = dict(existing or {})
+    merged["id"] = incoming.get("id") or merged.get("id", "")
+    merged["name"] = incoming.get("name") or merged.get("name", "unknown")
+    merged["cursor_tool_enum"] = incoming.get("cursor_tool_enum") or merged.get("cursor_tool_enum", 0)
+    merged["stream_source"] = incoming.get("stream_source") or merged.get("stream_source", "")
+    merged["is_streaming"] = bool(merged.get("is_streaming") or incoming.get("is_streaming"))
+    merged["is_last_message"] = bool(merged.get("is_last_message") or incoming.get("is_last_message"))
+    merged["saw_partial_start"] = bool(merged.get("saw_partial_start") or incoming.get("saw_partial_start"))
+
+    raw_args = _merge_raw_args(merged.get("raw_args", ""), incoming.get("raw_args", ""))
+    merged["raw_args"] = raw_args
+
+    existing_input = merged.get("input")
+    if not isinstance(existing_input, dict):
+        existing_input = {}
+    incoming_input = incoming.get("input")
+    if not isinstance(incoming_input, dict):
+        incoming_input = {}
+    combined_input = dict(existing_input)
+    if incoming_input:
+        combined_input.update(incoming_input)
+
+    if raw_args:
+        params, json_complete = _decode_json_args(raw_args)
+        merged["json_complete"] = json_complete
+        if params:
+            merged["input"] = {**combined_input, **params}
+        else:
+            merged["input"] = combined_input
+    else:
+        merged["input"] = combined_input
+        merged["json_complete"] = bool(merged.get("input"))
+
+    return merged
+
+
+def _tool_call_is_ready(tc: Dict) -> bool:
+    if not tc.get("id"):
+        return False
+    if tc.get("input") and tc.get("stream_source") == "client_side_tool_call":
+        if not _tool_call_has_required_input(tc):
+            return False
+        return True
+    if tc.get("saw_partial_start") and not tc.get("raw_args") and not tc.get("input"):
+        return False
+    if tc.get("is_last_message"):
+        return bool(tc.get("json_complete") or tc.get("input"))
+    if str(tc.get("stream_source", "")).startswith("streamed_tool_call_v"):
+        return bool(tc.get("json_complete") or tc.get("input"))
+    if tc.get("is_streaming"):
+        return False
+    return bool(tc.get("json_complete") or tc.get("input"))
+
+
+def _tool_call_has_required_input(tc: Dict) -> bool:
+    tool_enum = tc.get("cursor_tool_enum", 0)
+    tool_name = str(tc.get("name", ""))
+    tool_input = tc.get("input") or {}
+    if not isinstance(tool_input, dict):
+        return False
+
+    if tool_enum == 38 or tool_name in {"write", "search_replace"}:
+        if tool_input.get("waiting_for_file_contents"):
+            return False
+        return any(
+            tool_input.get(k)
+            for k in ("contents_after_edit", "content", "contents", "new_string", "old_string")
+        )
+
+    if tool_enum == 15 or tool_name == "run_terminal_cmd":
+        return bool(tool_input.get("command"))
+
+    if tool_enum == 40 or tool_name == "read_file":
+        return bool(
+            tool_input.get("relative_workspace_path")
+            or tool_input.get("target_file")
+            or tool_input.get("file_path")
+        )
+
+    if tool_enum in (41, 42) or tool_name in {"grep", "ripgrep_raw_search", "glob_file_search"}:
+        return bool(tool_input.get("pattern") or tool_input.get("glob_pattern") or tool_input.get("query"))
+
+    return bool(tool_input)
+
+
+def _extract_typed_params(fields: Dict, name: str, source: str = "client_side_tool_call") -> Dict[str, Any]:
+    params: Dict[str, Any] = {}
+    if source == "streamed_tool_call_v1":
+        extractors = _STREAMED_V1_TYPED_PARAM_EXTRACTORS
+    elif source == "streamed_tool_call_v2":
+        extractors = _CLIENT_SIDE_TYPED_PARAM_EXTRACTORS
+    else:
+        extractors = _CLIENT_SIDE_TYPED_PARAM_EXTRACTORS
+    try:
+        for fnum, param_extract in extractors:
             sub = ProtobufDecoder.get_bytes(fields, fnum)
             if sub:
-                return param_extract(sub)
+                extracted = param_extract(sub)
+                if extracted:
+                    params.update(extracted)
     except Exception:
         pass
     return params
@@ -649,9 +1157,57 @@ def _extract_edit_params(sub: bytes) -> Dict[str, Any]:
     path = ProtobufDecoder.get_string(sf, 1)
     if path:
         p["relative_workspace_path"] = path
-    contents = ProtobufDecoder.get_string(sf, 2) or ProtobufDecoder.get_string(sf, 3)
+    # Try multiple fields for content: field 2, 3, 4, 5
+    contents = (ProtobufDecoder.get_string(sf, 2)
+                or ProtobufDecoder.get_string(sf, 3)
+                or ProtobufDecoder.get_string(sf, 4)
+                or ProtobufDecoder.get_string(sf, 5))
     if contents:
         p["contents_after_edit"] = contents
+    old_str = ProtobufDecoder.get_string(sf, 6) or ProtobufDecoder.get_string(sf, 3)
+    new_str = ProtobufDecoder.get_string(sf, 7) or ProtobufDecoder.get_string(sf, 4)
+    if old_str and "relative_workspace_path" in p:
+        p["old_string"] = old_str
+    if new_str and "relative_workspace_path" in p:
+        p["new_string"] = new_str
+    log.debug("_extract_edit_params: fields=%s result_keys=%s", sorted(sf.keys()), list(p.keys()))
+    return p
+
+
+def _extract_edit_v2_params(sub: bytes) -> Dict[str, Any]:
+    sf = ProtobufDecoder.decode_message(sub)
+    p: Dict[str, Any] = {}
+    path = ProtobufDecoder.get_string(sf, 1)
+    if path:
+        p["relative_workspace_path"] = path
+
+    contents = (
+        ProtobufDecoder.get_string(sf, 2)
+        or ProtobufDecoder.get_string(sf, 9)
+    )
+    if not contents:
+        text_block = ProtobufDecoder.get_bytes(sf, 4)
+        if text_block:
+            text_fields = ProtobufDecoder.decode_message(text_block)
+            contents = ProtobufDecoder.get_string(text_fields, 1) or contents
+    if not contents:
+        code_block = ProtobufDecoder.get_bytes(sf, 5)
+        if code_block:
+            code_fields = ProtobufDecoder.decode_message(code_block)
+            contents = ProtobufDecoder.get_string(code_fields, 1) or contents
+    if contents:
+        p["contents_after_edit"] = contents
+
+    waiting = ProtobufDecoder.get_int(sf, 3)
+    if waiting is not None:
+        p["waiting_for_file_contents"] = bool(waiting)
+
+    result_for_model = ProtobufDecoder.get_string(sf, 8) or ProtobufDecoder.get_string(sf, 7)
+    if result_for_model:
+        p["result_for_model"] = result_for_model
+
+    log.debug("_extract_edit_v2_params: fields=%s result_keys=%s",
+              sorted(sf.keys()), list(p.keys()))
     return p
 
 
@@ -661,18 +1217,32 @@ def _extract_pattern_params(sub: bytes) -> Dict[str, Any]:
     return {"pattern": q} if q else {}
 
 
-_TYPED_PARAM_EXTRACTORS: List[Tuple[int, Any]] = [
+_CLIENT_SIDE_TYPED_PARAM_EXTRACTORS: List[Tuple[int, Any]] = [
     (23, _extract_terminal_params),
     (26, _extract_web_search_params),
-    (53, _extract_file_path_params),
     (8, _extract_file_path_params),
-    (52, _extract_dir_params),
     (12, _extract_dir_params),
-    (50, _extract_edit_params),
+    (13, _extract_edit_params),
+    (50, _extract_edit_v2_params),
+    (52, _extract_dir_params),
+    (53, _extract_file_path_params),
+    (19, _extract_file_path_params),
+    (54, _extract_pattern_params),
+    (55, _extract_pattern_params),
+]
+
+_STREAMED_V1_TYPED_PARAM_EXTRACTORS: List[Tuple[int, Any]] = [
+    (25, _extract_terminal_params),
+    (28, _extract_web_search_params),
+    (7, _extract_file_path_params),
+    (12, _extract_dir_params),
     (13, _extract_edit_params),
     (19, _extract_file_path_params),
+    (52, _extract_edit_v2_params),
+    (53, _extract_dir_params),
+    (54, _extract_file_path_params),
     (55, _extract_pattern_params),
-    (54, _extract_pattern_params),
+    (56, _extract_pattern_params),
 ]
 
 
@@ -716,23 +1286,123 @@ def extract_chunk(msg_type: int, payload: bytes) -> Optional[Tuple[str, str]]:
 def _parse_response_chunk(data: bytes) -> Optional[Tuple[str, str]]:
     outer = ProtobufDecoder.decode_message(data)
 
-    tool_data = ProtobufDecoder.get_bytes(outer, 1)
-    if tool_data:
-        tc = decode_tool_call(tool_data)
-        if tc:
-            return ("tool_call", json.dumps(tc, ensure_ascii=False))
+    if 1 in outer:
+        for wire_type, value in outer[1]:
+            if wire_type == 2 and isinstance(value, bytes) and len(value) > 5:
+                tc = decode_tool_call(value)
+                if tc:
+                    return ("tool_call", json.dumps(tc, ensure_ascii=False))
+        entries = outer[1]
+        entry_info = [(wt, len(v) if isinstance(v, bytes) else v) for wt, v in entries]
+        log.info("_parse_response_chunk: field 1 present (%d entries) but no valid tool_call: %s",
+                 len(entries), entry_info)
 
     resp_data = ProtobufDecoder.get_bytes(outer, 2)
     if not resp_data:
+        if 1 not in outer:
+            field_nums = sorted(outer.keys())
+            log.debug("_parse_response_chunk: no field 1 or 2, fields present: %s", field_nums)
         return None
 
     inner = ProtobufDecoder.decode_message(resp_data)
+    for field_num, version in ((13, 1), (36, 2)):
+        if field_num in inner:
+            for wire_type, value in inner[field_num]:
+                if wire_type == 2 and isinstance(value, bytes) and len(value) > 2:
+                    tc = decode_streamed_tool_call(value, version=version)
+                    if tc:
+                        return ("tool_call", json.dumps(tc, ensure_ascii=False))
+    if 15 in inner:
+        for wire_type, value in inner[15]:
+            if wire_type == 2 and isinstance(value, bytes) and len(value) > 2:
+                tc = decode_partial_tool_call(value)
+                if tc:
+                    return ("tool_call", json.dumps(tc, ensure_ascii=False))
     text = ProtobufDecoder.get_string(inner, 1)
     if text:
         return ("text", text)
     if 25 in inner:
         return ("separator", "")
+    inner_fields = sorted(inner.keys())
+    if inner_fields and inner_fields != [1]:
+        log.debug("_parse_response_chunk: inner fields=%s (no text in f1, no separator in f25)",
+                  inner_fields)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Embedded tool call parsing (model outputs tool calls as XML text)
+# ---------------------------------------------------------------------------
+
+_EMBEDDED_TOOL_USE_RE = re.compile(
+    r'<tool_use\b[^>]*>(.*?)</tool_use>',
+    re.DOTALL,
+)
+_RAW_TOOL_CALL_START_RE = re.compile(
+    r'\{\s*"id"\s*:\s*"toolu_[^"]+"',
+    re.DOTALL,
+)
+
+
+def _normalize_embedded_tool_call(tc: Dict[str, Any]) -> Optional[Dict]:
+    name = tc.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    tool_input = tc.get("input", {})
+    if not isinstance(tool_input, dict):
+        tool_input = {}
+    tool_id = tc.get("id")
+    if not isinstance(tool_id, str) or not tool_id:
+        tool_id = f"toolu_{uuid.uuid4().hex[:24]}"
+    return {"id": tool_id, "name": name, "input": tool_input}
+
+
+def _parse_raw_json_tool_calls(text: str) -> List[Dict]:
+    tool_calls: List[Dict] = []
+    decoder = json.JSONDecoder()
+    for match in _RAW_TOOL_CALL_START_RE.finditer(text):
+        try:
+            obj, _end = decoder.raw_decode(text[match.start():])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            normalized = _normalize_embedded_tool_call(obj)
+            if normalized:
+                tool_calls.append(normalized)
+    return tool_calls
+
+
+def _looks_like_embedded_tool_fragment(text: str) -> bool:
+    if "<tool" in text or "</tool" in text:
+        return True
+    return (
+        "toolu_" in text
+        and '"name"' in text
+        and ('"input"' in text or '"file_path"' in text or '"command"' in text)
+    )
+
+
+def _parse_embedded_tool_calls(text: str) -> List[Dict]:
+    """Parse <tool_use>JSON</tool_use> blocks from model text output.
+
+    Some models (especially thinking variants) emit tool calls as XML text
+    instead of using the native protobuf tool-call mechanism.  This extracts
+    those embedded calls so they can be forwarded as proper tool_use blocks.
+    """
+    tool_calls: List[Dict] = []
+    for match in _EMBEDDED_TOOL_USE_RE.finditer(text):
+        content = match.group(1).strip()
+        try:
+            tc = json.loads(content)
+            if isinstance(tc, dict):
+                normalized = _normalize_embedded_tool_call(tc)
+                if normalized:
+                    tool_calls.append(normalized)
+        except (json.JSONDecodeError, TypeError):
+            pass
+    if tool_calls:
+        return tool_calls
+    return _parse_raw_json_tool_calls(text)
 
 
 # ---------------------------------------------------------------------------
@@ -740,7 +1410,8 @@ def _parse_response_chunk(data: bytes) -> Optional[Tuple[str, str]]:
 # ---------------------------------------------------------------------------
 
 def encode_tool_result_proto(tool_enum: int, tool_call_id: str,
-                             content: str, is_error: bool = False) -> bytes:
+                             content: str, is_error: bool = False,
+                             cc_name: str = "") -> bytes:
     """Encode a ClientSideToolV2Result protobuf message."""
     msg = b""
     msg += ProtobufEncoder.encode_field(1, 0, tool_enum)
@@ -752,13 +1423,14 @@ def encode_tool_result_proto(tool_enum: int, tool_call_id: str,
         msg += ProtobufEncoder.encode_field(8, 2, err)
     else:
         result_field = RESULT_FIELD_MAP.get(tool_enum, 2)
-        result_bytes = _encode_result_for_tool(tool_enum, content)
+        result_bytes = _encode_result_for_tool(tool_enum, content, cc_name=cc_name)
         msg += ProtobufEncoder.encode_field(result_field, 2, result_bytes)
 
     return msg
 
 
-def _encode_result_for_tool(tool_enum: int, content: str) -> bytes:
+def _encode_result_for_tool(tool_enum: int, content: str,
+                            cc_name: str = "") -> bytes:
     """Encode tool-specific result protobuf inner message."""
     if tool_enum == 40:  # READ_FILE_V2
         return ProtobufEncoder.encode_field(1, 2, content)
@@ -767,6 +1439,10 @@ def _encode_result_for_tool(tool_enum: int, content: str) -> bytes:
         msg += ProtobufEncoder.encode_field(2, 0, 0)
         return msg
     elif tool_enum in (38, 7):  # EDIT_FILE_V2 / EDIT_FILE
+        if cc_name == "Write":
+            msg = ProtobufEncoder.encode_field(1, 2, content or "")
+            msg += ProtobufEncoder.encode_field(2, 0, 1)
+            return msg
         return ProtobufEncoder.encode_field(2, 0, 1)
     elif tool_enum in (39, 6):  # LIST_DIR_V2 / LIST_DIR
         return ProtobufEncoder.encode_field(1, 2, content)
@@ -790,9 +1466,11 @@ def _encode_result_for_tool(tool_enum: int, content: str) -> bytes:
 
 
 def encode_tool_result_frame(tool_enum: int, tool_call_id: str,
-                             content: str, is_error: bool = False) -> bytes:
+                             content: str, is_error: bool = False,
+                             cc_name: str = "") -> bytes:
     """Wrap a tool result in a StreamUnifiedChatRequestWithTools field-2 frame."""
-    result_msg = encode_tool_result_proto(tool_enum, tool_call_id, content, is_error)
+    result_msg = encode_tool_result_proto(tool_enum, tool_call_id, content, is_error,
+                                          cc_name=cc_name)
     wrapper = ProtobufEncoder.encode_field(2, 2, result_msg)
     magic = 0x00
     return bytes([magic]) + struct.pack(">I", len(wrapper)) + wrapper
@@ -1121,7 +1799,35 @@ class BidiSession:
     cc_tool_schemas: Dict[str, set] = dataclass_field(default_factory=dict)
     tool_call_map: Dict[str, Dict] = dataclass_field(default_factory=dict)
     created_at: float = dataclass_field(default_factory=time.time)
+    seen_tool_ids: Set[str] = dataclass_field(default_factory=set)
+    pending_tool_calls: Dict[str, Dict] = dataclass_field(default_factory=dict)
     _closed: bool = False
+    _keepalive_task: Optional[asyncio.Task] = dataclass_field(default=None, repr=False)
+    _sse_keepalive_task: Optional[asyncio.Task] = dataclass_field(default=None, repr=False)
+
+    def start_keepalive(self, interval: float = 15.0):
+        """Start periodic h2 PING to prevent idle timeout on the bidi stream."""
+        if self._keepalive_task and not self._keepalive_task.done():
+            return
+
+        async def _loop():
+            try:
+                while not self._closed and not self.conn._stream_ended:
+                    await asyncio.sleep(interval)
+                    if self._closed or self.conn._stream_ended:
+                        break
+                    await self.conn.ping()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        self._keepalive_task = asyncio.ensure_future(_loop())
+
+    def stop_keepalive(self):
+        if self._keepalive_task and not self._keepalive_task.done():
+            self._keepalive_task.cancel()
+            self._keepalive_task = None
 
     async def send_initial_request(self, messages: List[Dict], model: str,
                                    instruction: str,
@@ -1133,6 +1839,7 @@ class BidiSession:
         log.info("Sent initial request (%d bytes) on stream %d", len(body), self.conn.stream_id)
 
     async def send_cc_tool_results(self, results: List[Dict]):
+        self.stop_keepalive()
         sent = 0
         for r in results:
             tid = r.get("tool_use_id", "")
@@ -1149,7 +1856,7 @@ class BidiSession:
             is_error = bool(r.get("is_error"))
             frame = encode_tool_result_frame(
                 mapping["cursor_tool_enum"], mapping["cursor_tool_call_id"],
-                content, is_error,
+                content, is_error, cc_name=mapping.get("cc_name", ""),
             )
             await self.conn.send_data(frame)
             self.tool_call_map.pop(tid, None)
@@ -1175,23 +1882,48 @@ class BidiSession:
         cc_tool_calls: List[Dict] = []
         has_tool_calls = False
         received_content = False
+        has_text_block = False
 
-        TOOL_IDLE_TIMEOUT = 5.0
+        TOOL_IDLE_TIMEOUT = 120.0
+        SSE_KEEPALIVE_INTERVAL = 10.0
+
+        async def _sse_keepalive_loop():
+            """Send SSE comments periodically to prevent client-side idle timeout."""
+            try:
+                while True:
+                    await asyncio.sleep(SSE_KEEPALIVE_INTERVAL)
+                    try:
+                        await resp.write(b": keepalive\n\n")
+                    except (ConnectionResetError, ConnectionError, OSError):
+                        break
+            except asyncio.CancelledError:
+                pass
+
+        if self._sse_keepalive_task and not self._sse_keepalive_task.done():
+            self._sse_keepalive_task.cancel()
+        self._sse_keepalive_task = asyncio.ensure_future(_sse_keepalive_loop())
+
+        async def close_current_block():
+            nonlocal block_index, current_block
+            if current_block is None:
+                return
+            if current_block == CHUNK_THINKING:
+                await resp.write(make_signature_delta(block_index, "").encode())
+            await resp.write(make_content_block_stop(block_index).encode())
+            block_index += 1
+            current_block = None
 
         async def open_block(btype: str):
-            nonlocal block_index, current_block
-            if current_block is not None:
-                await resp.write(make_content_block_stop(block_index).encode())
-                block_index += 1
+            nonlocal current_block, has_text_block
+            await close_current_block()
             await resp.write(make_content_block_start(block_index, block_type=btype).encode())
             current_block = btype
+            if btype == CHUNK_TEXT:
+                has_text_block = True
 
         async def emit_tool_use(call: Dict):
             nonlocal block_index, current_block
-            if current_block is not None:
-                await resp.write(make_content_block_stop(block_index).encode())
-                block_index += 1
-                current_block = None
+            await close_current_block()
             await resp.write(make_tool_use_block_start(block_index, call["id"], call["name"]).encode())
             await resp.write(make_tool_use_block_delta(
                 block_index, json.dumps(call["input"], ensure_ascii=False)
@@ -1199,15 +1931,58 @@ class BidiSession:
             await resp.write(make_content_block_stop(block_index).encode())
             block_index += 1
 
+        def finalize_tool_call_chunk(tc_chunk: Dict, *, log_prefix: str = "") -> Optional[Dict]:
+            tc_id = tc_chunk.get("id", "")
+            if not tc_id:
+                return None
+            if tc_id in seen_tool_ids:
+                log.debug("%sDuplicate tool_call id=%s, skipping", log_prefix, tc_id)
+                return None
+            merged = _merge_tool_call_chunk(self.pending_tool_calls.get(tc_id), tc_chunk)
+            if not _tool_call_is_ready(merged):
+                self.pending_tool_calls[tc_id] = merged
+                log.info("%sBuffering tool_call id=%s source=%s raw_args_len=%d json_complete=%s "
+                         "streaming=%s last=%s partial=%s",
+                         log_prefix, tc_id, merged.get("stream_source"),
+                         len(merged.get("raw_args", "")), merged.get("json_complete"),
+                         merged.get("is_streaming"), merged.get("is_last_message"),
+                         merged.get("saw_partial_start"))
+                return None
+            self.pending_tool_calls.pop(tc_id, None)
+            seen_tool_ids.add(tc_id)
+            log.info("%sTool call finalized: enum=%d name=%s id=%s raw_args_len=%d source=%s",
+                     log_prefix, merged.get("cursor_tool_enum", 0), merged.get("name"),
+                     tc_id, len(merged.get("raw_args", "")), merged.get("stream_source"))
+            return merged
+
+        pending_proxy_tools = 0
+        seen_tool_ids = self.seen_tool_ids
+        INITIAL_TIMEOUT = 600.0 if is_thinking_model else 300.0
+        chunk_count = 0
+        text_chunks = 0
+        separator_seen = False
+        first_text_logged = False
+        thinking_text_buffer: List[str] = []
+        thinking_flushed = False
+        text_phase_buffer: List[str] = []
+        buffering_tool_thinking = False
+        buffering_tool_text = False
+
         while True:
-            timeout = TOOL_IDLE_TIMEOUT if has_tool_calls else 180.0
+            if pending_proxy_tools > 0:
+                timeout = 300.0
+            elif has_tool_calls and cc_tool_calls:
+                timeout = TOOL_IDLE_TIMEOUT
+            elif not received_content:
+                timeout = INITIAL_TIMEOUT
+            else:
+                timeout = 180.0
             msg_type, payload = await self.conn.receive_frame(timeout=timeout)
 
             if msg_type is None:
-                if has_tool_calls and cc_tool_calls:
-                    break
-                if has_tool_calls:
-                    break
+                if pending_proxy_tools > 0:
+                    log.warning("Bidi receive timeout while %d proxy tools pending — stream may be closed",
+                                pending_proxy_tools)
                 break
 
             if payload is not None and len(payload) == 0:
@@ -1224,10 +1999,10 @@ class BidiSession:
                 err_title = detail_info.get("title", "Cursor API Error")
                 err_detail = detail_info.get("detail", str(e))
                 err_msg = f"[{err_title}] {err_detail}"
-                if current_block is None:
-                    await open_block("text")
+                if current_block != CHUNK_TEXT:
+                    await open_block(CHUNK_TEXT)
                 await resp.write(
-                    make_content_block_delta(err_msg, block_index, block_type="text").encode()
+                    make_content_block_delta(err_msg, block_index, block_type=CHUNK_TEXT).encode()
                 )
                 break
 
@@ -1235,67 +2010,313 @@ class BidiSession:
                 continue
 
             rtype, rcontent = result
+            chunk_count += 1
 
             if rtype == "separator":
+                separator_seen = True
                 if phase == CHUNK_THINKING:
+                    log.info("Separator received — switching from thinking to text phase")
+                    if thinking_text_buffer:
+                        await open_block(CHUNK_THINKING)
+                        await resp.write(
+                            make_content_block_delta(
+                                "".join(thinking_text_buffer), block_index,
+                                block_type=CHUNK_THINKING).encode()
+                        )
+                        thinking_flushed = True
                     phase = CHUNK_TEXT
                 continue
 
             if rtype == "tool_call":
                 has_tool_calls = True
-                received_content = True
                 tc = json.loads(rcontent)
+                tc_id = tc.get("id", "")
+                log.info("Tool call chunk: enum=%d name=%s id=%s json_complete=%s source=%s",
+                         tc.get("cursor_tool_enum", 0), tc.get("name"), tc_id,
+                         tc.get("json_complete", True), tc.get("stream_source"))
+
+                if thinking_text_buffer and not thinking_flushed:
+                    await open_block(CHUNK_THINKING)
+                    await resp.write(
+                        make_content_block_delta(
+                            "".join(thinking_text_buffer), block_index,
+                            block_type=CHUNK_THINKING).encode()
+                    )
+                    thinking_flushed = True
+
+                tc = finalize_tool_call_chunk(tc)
+                if not tc:
+                    continue
+
+                received_content = True
                 tool_enum = tc.get("cursor_tool_enum", 0)
-                log.info("Tool call: enum=%d name=%s id=%s", tool_enum, tc.get("name"), tc.get("id"))
 
                 if self.proxy_executor.can_handle(tool_enum):
-                    content, is_error = await asyncio.get_event_loop().run_in_executor(
-                        None, self.proxy_executor.execute, tc,
-                    )
-                    frame = encode_tool_result_frame(tool_enum, tc["id"], content, is_error)
-                    await self.conn.send_data(frame)
-                    log.info("Proxy executed tool %s, sent result (%d bytes)",
-                             tc.get("name"), len(frame))
+                    pending_proxy_tools += 1
+
+                    async def _exec_proxy_tool(tc_inner=tc, enum_inner=tool_enum):
+                        nonlocal pending_proxy_tools
+                        try:
+                            content, is_error = await asyncio.get_event_loop().run_in_executor(
+                                None, self.proxy_executor.execute, tc_inner,
+                            )
+                            frame = encode_tool_result_frame(enum_inner, tc_inner["id"], content, is_error)
+                            await self.conn.send_data(frame)
+                            log.info("Proxy executed tool %s, sent result (%d bytes)",
+                                     tc_inner.get("name"), len(frame))
+                        except Exception as e:
+                            log.error("Proxy tool %s failed: %s", tc_inner.get("name"), e)
+                            try:
+                                err_frame = encode_tool_result_frame(
+                                    enum_inner, tc_inner["id"],
+                                    f"Proxy tool error: {e}", True)
+                                await self.conn.send_data(err_frame)
+                            except Exception:
+                                pass
+                        finally:
+                            pending_proxy_tools -= 1
+
+                    asyncio.ensure_future(_exec_proxy_tool())
                 else:
-                    translated = _translate_cursor_tool_to_cc(tc, self.cc_tool_schemas)
+                    translated = _translate_cursor_tool_to_cc(
+                        tc, self.cc_tool_schemas, self.proxy_executor.workspace_root
+                    )
                     cc_id = translated["id"]
                     self.tool_call_map[cc_id] = {
                         "cursor_tool_enum": tool_enum,
                         "cursor_tool_call_id": tc["id"],
                         "cursor_name": tc.get("name", ""),
+                        "cc_name": translated["name"],
                     }
                     cc_tool_calls.append(translated)
-                continue
+                    drain_deadline = time.monotonic() + 2.0
+                    while time.monotonic() < drain_deadline:
+                        dt, dp = await self.conn.receive_frame(timeout=0.5)
+                        if dt is None:
+                            break
+                        if dp and len(dp) > 0:
+                            try:
+                                dr = extract_chunk(dt, dp)
+                            except RuntimeError:
+                                break
+                            if dr and dr[0] == "tool_call":
+                                extra_tc = json.loads(dr[1])
+                                extra_tc = finalize_tool_call_chunk(extra_tc, log_prefix="drain: ")
+                                if not extra_tc:
+                                    continue
+                                extra_enum = extra_tc.get("cursor_tool_enum", 0)
+                                if self.proxy_executor.can_handle(extra_enum):
+                                    pending_proxy_tools += 1
+                                    async def _drain_exec(tc_i=extra_tc, e_i=extra_enum):
+                                        nonlocal pending_proxy_tools
+                                        try:
+                                            c, ie = await asyncio.get_event_loop().run_in_executor(
+                                                None, self.proxy_executor.execute, tc_i)
+                                            f = encode_tool_result_frame(e_i, tc_i["id"], c, ie)
+                                            await self.conn.send_data(f)
+                                        except Exception as e:
+                                            log.error("Drain proxy tool %s failed: %s",
+                                                      tc_i.get("name"), e)
+                                            try:
+                                                err_f = encode_tool_result_frame(
+                                                    e_i, tc_i["id"],
+                                                    f"Proxy tool error: {e}", True)
+                                                await self.conn.send_data(err_f)
+                                            except Exception:
+                                                pass
+                                        finally:
+                                            pending_proxy_tools -= 1
+                                    asyncio.ensure_future(_drain_exec())
+                                else:
+                                    extra_tr = _translate_cursor_tool_to_cc(
+                                        extra_tc, self.cc_tool_schemas,
+                                        self.proxy_executor.workspace_root,
+                                    )
+                                    self.tool_call_map[extra_tr["id"]] = {
+                                        "cursor_tool_enum": extra_enum,
+                                        "cursor_tool_call_id": extra_tc["id"],
+                                        "cursor_name": extra_tc.get("name", ""),
+                                        "cc_name": extra_tr["name"],
+                                    }
+                                    cc_tool_calls.append(extra_tr)
+                    break
 
             if rtype in (CHUNK_TEXT, CHUNK_THINKING):
                 received_content = True
-                target_phase = rtype if rtype in (CHUNK_TEXT, CHUNK_THINKING) else phase
-                if target_phase != current_block:
-                    await open_block(target_phase)
+                text_chunks += 1
+                if not first_text_logged:
+                    first_text_logged = True
+                    log.info("First text chunk (phase=%s): %.200s", phase, rcontent)
+                if "tool_use" in rcontent or '"name":' in rcontent:
+                    log.warning("Text chunk (phase=%s) may contain embedded tool call: %.300s",
+                                phase, rcontent)
+                target_phase = phase
+                if target_phase == CHUNK_THINKING:
+                    thinking_text_buffer.append(rcontent)
+                    recent_thinking = "".join(thinking_text_buffer)[-512:]
+                    if not buffering_tool_thinking and _looks_like_embedded_tool_fragment(recent_thinking):
+                        buffering_tool_thinking = True
+                        log.info("Buffering thinking text (embedded tool call detected)")
+                else:
+                    text_phase_buffer.append(rcontent)
+                    recent_text = "".join(text_phase_buffer)[-512:]
+                    if not buffering_tool_text and _looks_like_embedded_tool_fragment(recent_text):
+                        buffering_tool_text = True
+                        log.info("Buffering text output (embedded tool call detected)")
+                    if not buffering_tool_text:
+                        if target_phase != current_block:
+                            await open_block(target_phase)
+                        await resp.write(
+                            make_content_block_delta(rcontent, block_index,
+                                                     block_type=target_phase).encode()
+                        )
+
+        if self._sse_keepalive_task and not self._sse_keepalive_task.done():
+            self._sse_keepalive_task.cancel()
+            self._sse_keepalive_task = None
+
+        if self.pending_tool_calls:
+            pending_summary = []
+            ready_pending = []
+            for pending_id, pending_tc in list(self.pending_tool_calls.items()):
+                if _tool_call_is_ready(pending_tc):
+                    ready_pending.append(pending_tc)
+                    self.pending_tool_calls.pop(pending_id, None)
+                    seen_tool_ids.add(pending_id)
+                else:
+                    pending_summary.append({
+                        "id": pending_id,
+                        "name": pending_tc.get("name", ""),
+                        "source": pending_tc.get("stream_source", ""),
+                        "json_complete": pending_tc.get("json_complete"),
+                        "input_keys": sorted((pending_tc.get("input") or {}).keys()),
+                        "raw_args_len": len(pending_tc.get("raw_args", "")),
+                    })
+            for pending_tc in ready_pending:
+                tool_enum = pending_tc.get("cursor_tool_enum", 0)
+                if self.proxy_executor.can_handle(tool_enum):
+                    pending_proxy_tools += 1
+
+                    async def _late_exec(tc_inner=pending_tc, enum_inner=tool_enum):
+                        nonlocal pending_proxy_tools
+                        try:
+                            content, is_error = await asyncio.get_event_loop().run_in_executor(
+                                None, self.proxy_executor.execute, tc_inner,
+                            )
+                            frame = encode_tool_result_frame(enum_inner, tc_inner["id"], content, is_error)
+                            await self.conn.send_data(frame)
+                            log.info("Late proxy tool %s executed after stream close", tc_inner.get("name"))
+                        except Exception as e:
+                            log.error("Late proxy tool %s failed: %s", tc_inner.get("name"), e)
+                        finally:
+                            pending_proxy_tools -= 1
+
+                    asyncio.ensure_future(_late_exec())
+                else:
+                    translated = _translate_cursor_tool_to_cc(
+                        pending_tc, self.cc_tool_schemas, self.proxy_executor.workspace_root
+                    )
+                    self.tool_call_map[translated["id"]] = {
+                        "cursor_tool_enum": tool_enum,
+                        "cursor_tool_call_id": pending_tc["id"],
+                        "cursor_name": pending_tc.get("name", ""),
+                        "cc_name": translated["name"],
+                    }
+                    cc_tool_calls.append(translated)
+            if ready_pending:
+                log.warning("Recovered %d buffered tool calls at stream end", len(ready_pending))
+        if self.pending_tool_calls:
+            log.warning("Stream ended with %d incomplete tool calls still pending: %s",
+                        len(self.pending_tool_calls), pending_summary)
+            self.pending_tool_calls.clear()
+
+        if pending_proxy_tools > 0:
+            log.info("Waiting for %d pending proxy tools to complete...", pending_proxy_tools)
+            wait_start = time.monotonic()
+            while pending_proxy_tools > 0 and (time.monotonic() - wait_start) < 120.0:
+                await asyncio.sleep(0.2)
+            if pending_proxy_tools > 0:
+                log.warning("Timed out waiting for %d proxy tools", pending_proxy_tools)
+
+        # --- Flush unflushed thinking buffer ---
+        # If separator was never received, thinking text was never sent.
+        # Treat it as visible text output (the backend skipped the separator).
+        thinking_reclassified = False
+        if thinking_text_buffer and not thinking_flushed:
+            if not separator_seen:
+                log.warning("No separator received — reclassifying %d thinking chunks as text",
+                            len(thinking_text_buffer))
+                text_phase_buffer = thinking_text_buffer + text_phase_buffer
+                thinking_text_buffer = []
+                thinking_reclassified = True
+            else:
+                await open_block(CHUNK_THINKING)
                 await resp.write(
-                    make_content_block_delta(rcontent, block_index, block_type=target_phase).encode()
+                    make_content_block_delta(
+                        "".join(thinking_text_buffer), block_index,
+                        block_type=CHUNK_THINKING).encode()
                 )
+
+        # --- Flush buffered content / parse embedded tool calls ---
+        if not cc_tool_calls:
+            for buf_type, buf_data, was_buffered in [
+                (CHUNK_TEXT, text_phase_buffer, buffering_tool_text or thinking_reclassified),
+                (CHUNK_THINKING, thinking_text_buffer, buffering_tool_thinking),
+            ]:
+                if not buf_data:
+                    continue
+                accumulated = "".join(buf_data)
+                embedded = _parse_embedded_tool_calls(accumulated)
+                if embedded:
+                    log.info("Parsed %d embedded tool calls from %s buffer (%d chars, buffered=%s)",
+                             len(embedded), buf_type, len(accumulated), was_buffered)
+                    cc_tool_calls.extend(embedded)
+                    break
+                elif was_buffered and accumulated.strip():
+                    await open_block(buf_type)
+                    await resp.write(
+                        make_content_block_delta(accumulated, block_index,
+                                                 block_type=buf_type).encode()
+                    )
+        else:
+            if buffering_tool_text and text_phase_buffer:
+                accumulated = "".join(text_phase_buffer)
+                if accumulated.strip():
+                    await open_block(CHUNK_TEXT)
+                    await resp.write(
+                        make_content_block_delta(accumulated, block_index,
+                                                 block_type=CHUNK_TEXT).encode()
+                    )
 
         for tc in cc_tool_calls:
             await emit_tool_use(tc)
             log.info("Forwarded tool_use to CC: id=%s name=%s", tc["id"], tc["name"])
 
-        if current_block is not None:
+        await close_current_block()
+        if not has_text_block and not cc_tool_calls and received_content:
+            await resp.write(make_content_block_start(block_index, block_type="text").encode())
             await resp.write(make_content_block_stop(block_index).encode())
-        elif block_index == 0 and not cc_tool_calls:
-            if received_content:
-                await resp.write(make_content_block_start(0, block_type="text").encode())
-                await resp.write(make_content_block_stop(0).encode())
-            # When no content at all, skip empty block — caller handles retry or writes it
 
         stop_reason = "tool_use" if cc_tool_calls else "end_turn"
-        log.info("Bidi loop done: stop_reason=%s cc_tools=%d received_content=%s",
-                 stop_reason, len(cc_tool_calls), received_content)
+        log.info("Bidi loop done: stop_reason=%s cc_tools=%d received_content=%s "
+                 "chunks=%d text_chunks=%d separator=%s phase=%s",
+                 stop_reason, len(cc_tool_calls), received_content,
+                 chunk_count, text_chunks, separator_seen, phase)
+
+        if stop_reason == "tool_use":
+            self.start_keepalive()
+        else:
+            self.stop_keepalive()
+
         return stop_reason, received_content
 
     async def close(self):
         if not self._closed:
             self._closed = True
+            self.stop_keepalive()
+            if self._sse_keepalive_task and not self._sse_keepalive_task.done():
+                self._sse_keepalive_task.cancel()
+                self._sse_keepalive_task = None
             await self.conn.close()
 
 
@@ -1323,7 +2344,7 @@ def make_content_block_start(index: int = 0, block_type: str = "text") -> str:
     if block_type == "thinking":
         return sse_event("content_block_start", {
             "type": "content_block_start", "index": index,
-            "content_block": {"type": "thinking", "thinking": ""},
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
         })
     return sse_event("content_block_start", {
         "type": "content_block_start", "index": index,
@@ -1340,6 +2361,13 @@ def make_content_block_delta(text: str, index: int = 0, block_type: str = "text"
     return sse_event("content_block_delta", {
         "type": "content_block_delta", "index": index,
         "delta": {"type": "text_delta", "text": text},
+    })
+
+
+def make_signature_delta(index: int = 0, signature: str = "") -> str:
+    return sse_event("content_block_delta", {
+        "type": "content_block_delta", "index": index,
+        "delta": {"type": "signature_delta", "signature": signature},
     })
 
 
@@ -1586,8 +2614,10 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
     session_id: Optional[str] = None
     if tool_results:
         for sid, s in list(state.active_sessions.items()):
-            if s._closed:
+            if s._closed or s.conn.reader is None:
                 state.active_sessions.pop(sid, None)
+                if not s._closed:
+                    await s.close()
                 continue
             for tr in tool_results:
                 if tr.get("tool_use_id", "") in s.tool_call_map:
@@ -1599,10 +2629,10 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
 
     is_continuation = session is not None
 
-    # --- Evict stale sessions ---
+    # --- Evict stale sessions (skip the one we're about to use) ---
     now = time.time()
     for sid in [k for k, v in state.active_sessions.items()
-                if v._closed or (now - v.created_at > SESSION_TIMEOUT)]:
+                if k != session_id and (v._closed or (now - v.created_at > SESSION_TIMEOUT))]:
         stale = state.active_sessions.pop(sid, None)
         if stale and not stale._closed:
             await stale.close()
@@ -1620,6 +2650,8 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
              is_continuation, len(state.active_sessions))
     log.info("=" * 60)
 
+    old_tool_call_map: Optional[Dict] = None
+
     if is_continuation:
         log.info("Continuation: sending %d tool results to session %s", len(tool_results), session_id)
 
@@ -1631,10 +2663,14 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
             await session.conn._pump(timeout=0.1)
         except asyncio.TimeoutError:
             pass
+        except Exception as e:
+            log.warning("Pump drain failed before continuation: %s", e)
+            session.conn._stream_ended = True
 
         if session.conn._stream_ended:
             log.warning("Bidi stream closed by server before continuation; "
                         "falling back to fresh connection")
+            old_tool_call_map = dict(session.tool_call_map)
             await session.close()
             state.active_sessions.pop(session_id, None)
             is_continuation = False
@@ -1645,6 +2681,7 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
                 await session.send_cc_tool_results(tool_results)
             except Exception as e:
                 log.error("Failed to send tool results: %s", e)
+                old_tool_call_map = dict(session.tool_call_map)
                 await session.close()
                 state.active_sessions.pop(session_id, None)
                 is_continuation = False
@@ -1663,6 +2700,9 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
         proxy_exec.context_urls = _extract_urls_from_messages(messages)
         log.info("Context URLs extracted from messages: %r", proxy_exec.context_urls)
         session = BidiSession(conn=conn, proxy_executor=proxy_exec)
+        if old_tool_call_map:
+            session.tool_call_map = old_tool_call_map
+            log.info("Transferred %d tool_call mappings to new session", len(old_tool_call_map))
         if tools:
             session.cc_tool_schemas = _build_cc_tool_schemas(tools)
         state.active_sessions[session_id] = session
@@ -1697,8 +2737,10 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
         stop_reason, received_content = await session.run_bidi_loop(
             resp, anthropic_model, is_thinking_model,
         )
-    except (ConnectionResetError, ConnectionError) as e:
+    except (ConnectionResetError, ConnectionError, OSError) as e:
         log.warning("Client disconnected: %s", e)
+        await session.close()
+        state.active_sessions.pop(session_id, None)
         return resp
     except Exception as e:
         log.error("Bidi loop error: %s", e, exc_info=True)
@@ -1712,6 +2754,7 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
     if not received_content and is_continuation and stop_reason == "end_turn":
         log.warning("No content from continuation (stream likely closed); "
                     "retrying with fresh connection")
+        retry_tool_map = dict(session.tool_call_map)
         await session.close()
         state.active_sessions.pop(session_id, None)
 
@@ -1725,6 +2768,8 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
         )
         proxy_exec.context_urls = _extract_urls_from_messages(messages)
         session = BidiSession(conn=conn, proxy_executor=proxy_exec)
+        if retry_tool_map:
+            session.tool_call_map = retry_tool_map
         if tools:
             session.cc_tool_schemas = _build_cc_tool_schemas(tools)
         state.active_sessions[session_id] = session
@@ -1736,8 +2781,10 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
             stop_reason, received_content = await session.run_bidi_loop(
                 resp, anthropic_model, is_thinking_model,
             )
-        except (ConnectionResetError, ConnectionError) as e:
+        except (ConnectionResetError, ConnectionError, OSError) as e:
             log.warning("Client disconnected during retry: %s", e)
+            await session.close()
+            state.active_sessions.pop(session_id, None)
             return resp
         except Exception as e:
             log.error("Retry bidi loop error: %s", e, exc_info=True)
@@ -1753,10 +2800,10 @@ async def handle_messages(request: web.Request) -> web.StreamResponse:
         await resp.write(make_message_delta(stop_reason).encode())
         await resp.write(make_message_stop().encode())
         await resp.write_eof()
-    except (ConnectionResetError, ConnectionError):
+    except (ConnectionResetError, ConnectionError, OSError):
         pass
 
-    if stop_reason == "end_turn":
+    if stop_reason == "end_turn" or (stop_reason == "tool_use" and not session.tool_call_map):
         await session.close()
         state.active_sessions.pop(session_id, None)
 
@@ -1793,7 +2840,9 @@ async def _handle_non_stream(session: BidiSession, anthropic_model: str,
 
     text_parts = []
     thinking_parts = []
+    signature_parts = []
     tool_uses = []
+    tool_input_buffers: Dict[int, List[str]] = {}
     for chunk in fake.chunks:
         try:
             raw = chunk.decode()
@@ -1806,27 +2855,43 @@ async def _handle_non_stream(session: BidiSession, anthropic_model: str,
                 except Exception:
                     continue
                 dtype = d.get("type")
-                if dtype == "content_block_delta":
+                if dtype == "content_block_start":
+                    cb = d.get("content_block", {})
+                    if cb.get("type") == "tool_use":
+                        idx = len(tool_uses)
+                        tool_uses.append({"id": cb["id"], "name": cb["name"], "input": {}})
+                        tool_input_buffers[idx] = []
+                elif dtype == "content_block_delta":
                     delta = d.get("delta", {})
                     if delta.get("type") == "text_delta":
                         text_parts.append(delta.get("text", ""))
                     elif delta.get("type") == "thinking_delta":
                         thinking_parts.append(delta.get("thinking", ""))
-                elif dtype == "content_block_start":
-                    cb = d.get("content_block", {})
-                    if cb.get("type") == "tool_use":
-                        tool_uses.append({"id": cb["id"], "name": cb["name"], "input": {}})
-                    elif dtype == "content_block_delta":
-                        delta = d.get("delta", {})
-                        if delta.get("type") == "input_json_delta" and tool_uses:
+                    elif delta.get("type") == "signature_delta":
+                        signature_parts.append(delta.get("signature", ""))
+                    elif delta.get("type") == "input_json_delta" and tool_uses:
+                        idx = len(tool_uses) - 1
+                        tool_input_buffers.setdefault(idx, []).append(
+                            delta.get("partial_json", ""))
+                elif dtype == "content_block_stop":
+                    idx = len(tool_uses) - 1
+                    if idx >= 0 and idx in tool_input_buffers:
+                        combined = "".join(tool_input_buffers[idx])
+                        if combined:
                             try:
-                                tool_uses[-1]["input"] = json.loads(delta.get("partial_json", "{}"))
-                            except Exception:
-                                pass
+                                tool_uses[idx]["input"] = json.loads(combined)
+                            except (json.JSONDecodeError, TypeError):
+                                log.warning("Non-stream: failed to parse tool input: %.200s",
+                                            combined)
+                        del tool_input_buffers[idx]
 
     content_blocks: List[Dict] = []
     if thinking_parts:
-        content_blocks.append({"type": "thinking", "thinking": "".join(thinking_parts)})
+        content_blocks.append({
+            "type": "thinking",
+            "thinking": "".join(thinking_parts),
+            "signature": "".join(signature_parts),
+        })
     if text_parts:
         content_blocks.append({"type": "text", "text": "".join(text_parts)})
     for tu in tool_uses:
