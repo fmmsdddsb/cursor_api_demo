@@ -6,6 +6,7 @@ crush.json
 opencode.json
 *.env
 .env.*
+.claude/
 
 # Log files
 *.log
